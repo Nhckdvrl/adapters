@@ -273,7 +273,7 @@ python src/distdebug-bench/scripts/parity_compare.py --upstream /path/to/distdeb
   through an environment variable, mini-swe-agent prints its config specs at startup, and that line in
   `/logs/agent/mini-swe-agent.txt` holds the key. The variable is also in the agent's environment, so
   commands the agent runs can read it; this holds for Harbor's installed agents in general and cannot be
-  changed from the task. Use a key you can revoke, and convert traces with `--redact-env` before sharing.
+  changed from the task (log echo reported as harbor-framework/harbor#4811). Use a key you can revoke, and convert traces with `--redact-env` before sharing.
 - **Upstream text the agent sees.** `.validate_diagnosis.py` is upstream's validator, copied unchanged.
   Its docstring says "the benchmark's output schema" but does not name the benchmark. Some issue
   descriptions mention other issue keys (e.g. ZOOKEEPER-2678 in zookeeper-2845); that is the original
