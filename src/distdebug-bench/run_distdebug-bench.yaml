@@ -1,6 +1,9 @@
 # Reference config for the DistDebug-Bench adapter (34-task Lite split).
 # Generate tasks first:  cd src/distdebug-bench && uv run distdebug-bench --output-dir ../../datasets/distdebug-bench
-# Then, from the adapters repo root:  harbor run -c src/distdebug-bench/run_distdebug-bench.yaml
+# Then, from the adapters repo root:  export STEPFUN_API_KEY=...  (or change the model below)
+#   harbor run -c src/distdebug-bench/run_distdebug-bench.yaml
+# Oracle (expected reward 1.0 = block_coverage on every task):
+#   harbor run -p datasets/distdebug-bench -a oracle
 jobs_dir: jobs
 n_attempts: 1
 timeout_multiplier: 1.0
@@ -15,23 +18,24 @@ environment:
 datasets:
   - path: datasets/distdebug-bench
 
-# Default: oracle agent (expected reward 1.0 = block_coverage on every task).
+# Default agent: the parity setup (Mini-SWE-Agent with the upstream prompt).
 agents:
-  - name: oracle
+  - name: mini-swe-agent
+    model_name: openai/step-5-preview
+    base_url: https://api.stepfun.com/step_plan/v1
+    model_api_key_name: STEPFUN_API_KEY
+    # Needed so Harbor accepts base_url together with config_file.
+    model_api_format: openai_chat_completions
+    override_timeout_sec: 7200
+    kwargs:
+      version: 2.2.8
+      cost_limit: "3.0"
+      # Required for any mini-swe-agent run of this benchmark. Without it Harbor sends the trial name,
+      # which starts with the bug id, as an X-Session-ID header and mini-swe-agent prints it to
+      # /logs/agent/mini-swe-agent.txt, which the agent can read (see README, Notes & Caveats).
+      session_id_headers: []
+      config_file: src/distdebug-bench/configs/harbor_mini_swe_agent.yaml
 
-# Parity agent (see run_distdebug-bench_parity.yaml):
-# agents:
-#   - name: mini-swe-agent
-#     model_name: openai/step-5-preview
-#     base_url: https://api.stepfun.com/step_plan/v1
-#     model_api_key_name: STEPFUN_API_KEY
-#     model_api_format: openai_chat_completions
-#     kwargs:
-#       version: 2.2.8
-#       cost_limit: "3.0"
-#       session_id_headers: []   # keep the bug id (in the trial name) out of the agent-readable log
-#       config_file: src/distdebug-bench/configs/harbor_mini_swe_agent.yaml
-#
 # Other Harbor agents use instruction.md directly (upstream's Codex/OpenCode prompt):
 # agents:
 #   - name: codex

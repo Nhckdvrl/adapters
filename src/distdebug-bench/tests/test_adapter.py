@@ -113,3 +113,34 @@ def test_oracle_and_nop_scores_with_generated_verifier(tmp_path):
                 assert reward["reward"] == 1.0 and reward["valid_diagnosis"] == 1
             else:
                 assert reward["reward"] == 0.0 and reward["valid_diagnosis"] == 0
+
+
+def _trial(job: Path, name: str, bug: str, started: str, reward: dict | None) -> None:
+    trial = job / name
+    (trial / "verifier").mkdir(parents=True)
+    (trial / "result.json").write_text(
+        json.dumps({"task_name": f"orderlab/distdebug-bench__{bug}", "started_at": started})
+    )
+    if reward is not None:
+        (trial / "verifier" / "reward.json").write_text(json.dumps(reward))
+
+
+def test_aggregate_valid_matches_upstream_selection(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from aggregate_valid import aggregate, trials
+
+    invalid = {"reward": 0.0, "valid_diagnosis": 0, "block_coverage": 0.0}
+    _trial(tmp_path, "a", "zookeeper-2845", "2026-01-01T00:00:00", invalid)
+    _trial(tmp_path, "b", "zookeeper-2845", "2026-01-01T00:01:00", {"reward": 1.0, "valid_diagnosis": 1, "block_coverage": 1.0})
+    _trial(tmp_path, "c", "zookeeper-2845", "2026-01-01T00:02:00", {"reward": 0.5, "valid_diagnosis": 1, "block_coverage": 0.5})
+    _trial(tmp_path, "d", "etcd-17507", "2026-01-01T00:00:00", None)  # verifier never wrote a reward
+    _trial(tmp_path / "_excluded", "e", "zookeeper-2845", "2025-12-31T00:00:00", {"reward": 0.0, "valid_diagnosis": 1, "block_coverage": 0.0})
+
+    one = aggregate(trials([tmp_path]), attempts=1)
+    assert one["per_bug"]["zookeeper-2845"]["block_coverage"] == 1.0  # first valid, not the invalid 0
+    assert one["metrics"]["block_coverage"] == 1.0
+    assert one["incomplete_bugs"] == {"etcd-17507": {"valid": 0, "trials": 1}}
+
+    three = aggregate(trials([tmp_path]), attempts=3)
+    assert three["per_bug"]["zookeeper-2845"]["block_coverage"] == 0.75
+    assert three["incomplete_bugs"]["zookeeper-2845"] == {"valid": 2, "trials": 3}

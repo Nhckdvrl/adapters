@@ -48,7 +48,8 @@ Mini-SWE-Agent, Codex CLI and OpenCode harnesses and a leakage checker.
 - **Oracle.** `solution/solve.sh` writes the labeled blocks as a valid diagnosis (results under Notes & Caveats).
 - **Tools for parity.** `scripts/harbor_job_to_distdebug.py` converts Harbor jobs into the upstream
   results layout, so upstream `score` and `leakage` run on them unchanged. `scripts/parity_compare.py`
-  rescores both sides with the same `score_run`.
+  rescores both sides with the same `score_run`. `scripts/aggregate_valid.py` applies upstream's
+  valid-attempt selection to Harbor's `reward.json` files.
 - No custom agent. Any Harbor agent can run the tasks.
 
 ## Generated Task Structure
@@ -90,7 +91,8 @@ harbor run -d orderlab/distdebug-bench -a <agent> -m "<model>"
 From the repository root, after generating the tasks:
 
 ```bash
-harbor run -c src/distdebug-bench/run_distdebug-bench.yaml           # oracle, all 34 tasks
+harbor run -p datasets/distdebug-bench -a oracle                     # oracle, all 34 tasks
+harbor run -c src/distdebug-bench/run_distdebug-bench.yaml           # parity agent setup (STEPFUN_API_KEY)
 harbor run -p datasets/distdebug-bench -a codex -m "openai/gpt-5-mini"
 # Mini-SWE-Agent with the upstream prompt
 harbor run -p datasets/distdebug-bench -a mini-swe-agent -m "<model>" \
@@ -98,8 +100,9 @@ harbor run -p datasets/distdebug-bench -a mini-swe-agent -m "<model>" \
   --ak 'session_id_headers=[]'
 ```
 
-Keep `session_id_headers=[]` with `mini-swe-agent` (see Notes & Caveats). If your model host is not in
-the allowlist, add it with `extra_allowed_hosts` or regenerate with `--allowed-hosts`.
+Keep `session_id_headers=[]` with `mini-swe-agent`; both run configs set it (see Notes & Caveats).
+If your model host is not in the allowlist, add it with `extra_allowed_hosts` or regenerate with
+`--allowed-hosts`.
 
 ### Running Individual Trial
 
@@ -108,14 +111,24 @@ harbor trial start -p datasets/distdebug-bench/zookeeper-2845                   
 harbor trial start -p datasets/distdebug-bench/zookeeper-2845 -a <agent> -m "<model>"
 ```
 
-Harbor averages each key of `reward.json` over trials, which matches upstream aggregation (attempts
-averaged per bug, bugs weighted equally). To use the upstream tools on a Harbor job:
+Harbor's job summary averages each key of `reward.json` over all trials, so a missing or invalid
+diagnosis counts as 0. Upstream instead reruns a bug until it has N schema-valid diagnoses and averages
+the first N valid ones per bug, then weights bugs equally. The two agree when every diagnosis is valid
+(as in all 36 parity trials) and differ otherwise: one trial at 1.0 plus one invalid trial gives 0.5 in
+Harbor and 1.0 upstream. To get upstream's number, aggregate with `scripts/aggregate_valid.py` (no
+upstream checkout needed); it lists bugs with fewer than N valid trials, which need more trials:
+
+```bash
+python src/distdebug-bench/scripts/aggregate_valid.py jobs/<job> [jobs/<more-trials> ...] --attempts 3
+```
+
+To use the upstream tools themselves (including the leakage rule) on a Harbor job:
 
 ```bash
 python scripts/harbor_job_to_distdebug.py jobs/<job> results/<name> --redact-env <API_KEY_VAR>
 cd /path/to/distdebug-bench      # at c3e929b
+python -m distdebug_bench.leakage /abs/path/results/<name> --quarantine
 python -m distdebug_bench.score /abs/path/results/<name> --subset lite --attempts 1
-python -m distdebug_bench.leakage /abs/path/results/<name>
 ```
 
 ## Usage: Create Task Directories
@@ -159,7 +172,12 @@ because the shared repo is over the Hub's file limit.
 
 **Setup (same on both sides).**
 - Mini-SWE-Agent 2.2.8, the harness of the paper's main table, and Harbor's built-in `mini-swe-agent`.
-- StepFun `step-5-preview` via the Step Plan OpenAI-compatible endpoint (chat completions).
+- StepFun `step-5-preview` via the Step Plan OpenAI-compatible endpoint (chat completions). StepFun
+  publishes no dated snapshot id for it: `/v1/models` lists `step-5-preview` (created 2026-09-16) and
+  every response reported that name. Runs: 2026-11-21 and 2026-11-22 on both sides.
+- Cost: $0 billed (Step Plan subscription). At StepFun's list price ($1.00/M input, $0.05–0.10/M
+  cached input, $2.70/M output) the 72 counted trials would cost about $24–34: original side 86.3M input
+  tokens (82.8M cached) and 1.26M output, Harbor side 113.6M input (109.8M cached) and 1.55M output.
 - Tasks: the 12-bug `parity` split (`parity_subset.txt`): the first Lite bug of each system plus
   `kafka-13668`, fixed before any run (10% of the 120-bug benchmark).
 - Prompt identical (checked on the saved trajectories; only the `uname` line in `<system_information>`
@@ -178,7 +196,9 @@ plus two that were not counted:
 - run 2, elasticsearch-128583: flagged by the upstream leakage check, because the agent read the bug id
   from Harbor's agent log (see Notes & Caveats). Excluded, and rerun after the fix. Run 3 used the fix.
 
-Both are kept in the parity upload (`_infra_failures/`, `_excluded/`). After them, the leakage check
+Both are kept in the parity upload (`_infra_failures/`, `_excluded/`). Upstream's rules would have
+discarded none of the original side's 36 attempts (all diagnoses valid, 0 flagged for leakage), so the
+Harbor-only gap from leakage that upstream discards is 0 here. After them, the leakage check
 flags 0 of 36 traces on each side, and the in-container `reward.json` equals upstream's offline
 rescoring on 36 of 36 Harbor trials.
 
@@ -247,16 +267,24 @@ python src/distdebug-bench/scripts/parity_compare.py --upstream /path/to/distdeb
   `/logs/agent/mini-swe-agent.txt`, which the agent can read. The trial name starts with the bug id. In
   one parity trial the agent found it there. The configs therefore set `session_id_headers: []`; with
   it, the bug id is not in that log, the process list, the environment or the hostname (checked in a
-  running trial). The same log line contains the model API key, so convert traces with `--redact-env`
-  before sharing them.
+  running trial).
+- **Model API key in the agent's reach.** `session_id_headers: []` does not remove the key. Harbor's
+  `mini-swe-agent` (0.27.0, and current `main`) passes it as `-c model.model_kwargs.api_key=...`
+  through an environment variable, mini-swe-agent prints its config specs at startup, and that line in
+  `/logs/agent/mini-swe-agent.txt` holds the key. The variable is also in the agent's environment, so
+  commands the agent runs can read it; this holds for Harbor's installed agents in general and cannot be
+  changed from the task. Use a key you can revoke, and convert traces with `--redact-env` before sharing.
 - **Upstream text the agent sees.** `.validate_diagnosis.py` is upstream's validator, copied unchanged.
   Its docstring says "the benchmark's output schema" but does not name the benchmark. Some issue
   descriptions mention other issue keys (e.g. ZOOKEEPER-2678 in zookeeper-2845); that is the original
   report text.
 - **Invalid diagnoses and leakage.** Upstream discards attempts without a valid diagnosis and attempts
   in which the agent saw the original issue or fix, then retries. Harbor scores the first case 0 with
-  `valid_diagnosis = 0` and cannot detect the second inside the verifier. Run upstream
-  `distdebug_bench.leakage` on converted traces to apply that rule.
+  `valid_diagnosis = 0` and cannot detect the second inside the verifier, so Harbor's job mean can be
+  lower than upstream's. `scripts/aggregate_valid.py` reproduces upstream's selection of valid attempts;
+  upstream `leakage --quarantine` on converted traces applies the leakage rule (see Running Individual
+  Trial). Among the 36 counted parity trials per side neither rule removed an attempt (the one earlier
+  Harbor trial flagged for leakage is in the attempt ledger under Parity).
 - **Label paths.** Some HDFS and Ignite labels omit the module prefix (e.g. `hadoop-hdfs/src/...`).
   The upstream scorer matches by containment, so repository-relative answers still match. Every labeled
   file of the 34 tasks resolves to exactly one file at its pinned commit.
