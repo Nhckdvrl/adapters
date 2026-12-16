@@ -15,6 +15,8 @@ The upstream tools can then be run unchanged on Harbor results:
 Trials of the same bug are numbered run-01, run-02, ... in start-time order.
 Directories whose name starts with "_" (e.g. ``_infra_failures``, ``_excluded``) are skipped.
 Trials with neither trace are listed at the end: upstream ``leakage`` cannot screen them.
+<out-dir> must not exist or be empty, so no file from an earlier export can be read as part of
+a new trial's run; export each job (or set of jobs) into a fresh directory.
 
 ``--redact-env NAME`` (repeatable) replaces the value of environment variable NAME with
 ``<REDACTED>`` in the copied files, including copies that the terminal line-wrapped.
@@ -103,13 +105,15 @@ def atif_messages(trajectory: dict) -> list[dict]:
     return messages
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("job", type=Path)
-    ap.add_argument("out", type=Path)
-    ap.add_argument("--redact-env", action="append", default=[])
-    args = ap.parse_args()
-    job, out, patterns = args.job, args.out, secret_patterns(args.redact_env)
+def convert(
+    job: Path, out: Path, patterns: list[re.Pattern[str]]
+) -> tuple[int, int, list[str]]:
+    """Export ``job`` into the empty directory ``out``; returns (trials, bugs, unscreened trial names)."""
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise SystemExit(
+            f"{out} is not empty: export into a new directory, so no diagnosis or trace "
+            "from an earlier export is scored as part of a new trial"
+        )
     trials = []
     # Works for one job (<job>/<trial>/result.json) or a directory of per-task jobs.
     for result_path in sorted(job.rglob("result.json")):
@@ -126,7 +130,9 @@ def main() -> int:
         bug = bug_of(result["task_name"])
         counts[bug] = counts.get(bug, 0) + 1
         run_dir = out / bug / f"run-{counts[bug]:02d}"
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir.mkdir(
+            parents=True
+        )  # fresh: out was empty and run numbers are unique per bug
         diagnosis = trial_dir / "artifacts" / "workspace" / "diagnosis.json"
         if diagnosis.is_file():
             copy_redacted(diagnosis, run_dir / "diagnosis.json", patterns)
@@ -165,7 +171,19 @@ def main() -> int:
         }
         (run_dir / "session_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
         (run_dir / "harbor_trial.txt").write_text(str(trial_dir.resolve()) + "\n")
-    print(f"Converted {len(trials)} trials of {len(counts)} bugs into {out}")
+    return len(trials), len(counts), unscreened
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("job", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--redact-env", action="append", default=[])
+    args = ap.parse_args()
+    n_trials, n_bugs, unscreened = convert(
+        args.job, args.out, secret_patterns(args.redact_env)
+    )
+    print(f"Converted {n_trials} trials of {n_bugs} bugs into {args.out}")
     if unscreened:
         print(
             f"{len(unscreened)} trial(s) have no agent trace, so upstream leakage cannot screen them:"

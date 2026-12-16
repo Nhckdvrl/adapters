@@ -169,3 +169,36 @@ def test_atif_trajectory_converts_for_upstream_leakage() -> None:
     call = messages[2]["tool_calls"][0]["function"]
     assert call["name"] == "bash" and json.loads(call["arguments"]) == {"command": "curl x"}
     assert messages[2]["reasoning_content"] == "think" and messages[3]["content"] == "out"
+
+
+def test_export_never_inherits_files_from_an_earlier_export(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from harbor_job_to_distdebug import convert
+
+    def job(name: str, with_files: bool) -> Path:
+        trial = tmp_path / name / "zookeeper-2845__x"
+        (trial / "agent").mkdir(parents=True)
+        (trial / "result.json").write_text(
+            json.dumps({"task_name": "orderlab/distdebug-bench__zookeeper-2845", "started_at": "t"})
+        )
+        if with_files:
+            (trial / "artifacts" / "workspace").mkdir(parents=True)
+            (trial / "artifacts" / "workspace" / "diagnosis.json").write_text("{}")
+            (trial / "agent" / "mini-swe-agent.trajectory.json").write_text('{"messages": []}')
+        return tmp_path / name
+
+    answered, failed = job("answered", True), job("failed", False)
+    out = tmp_path / "results"
+    convert(answered, out, [])
+    assert (out / "zookeeper-2845" / "run-01" / "diagnosis.json").exists()
+
+    with pytest.raises(SystemExit, match="not empty"):
+        convert(failed, out, [])  # same destination: rejected before writing
+    assert (out / "zookeeper-2845" / "run-01" / "harbor_trial.txt").read_text().strip().endswith(
+        "answered/zookeeper-2845__x"
+    )
+
+    fresh = tmp_path / "fresh"
+    assert convert(failed, fresh, []) == (1, 1, ["zookeeper-2845__x"])
+    run = fresh / "zookeeper-2845" / "run-01"
+    assert not (run / "diagnosis.json").exists() and not (run / "trajectory.json").exists()

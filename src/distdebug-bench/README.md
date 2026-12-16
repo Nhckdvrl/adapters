@@ -129,7 +129,7 @@ To use the upstream tools themselves (including the leakage rule) on a Harbor jo
 that writes a trajectory (trials without one are listed by the converter and stay unscreened):
 
 ```bash
-python scripts/harbor_job_to_distdebug.py jobs/<job> results/<name> --redact-env <API_KEY_VAR>
+python scripts/harbor_job_to_distdebug.py jobs/<job> results/<name> --redact-env <API_KEY_VAR>  # new dir
 cd /path/to/distdebug-bench      # at c3e929b
 python -m distdebug_bench.leakage /abs/path/results/<name> --quarantine
 python -m distdebug_bench.score /abs/path/results/<name> --subset lite --attempts 1
