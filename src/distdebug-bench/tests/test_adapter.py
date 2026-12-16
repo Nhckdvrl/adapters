@@ -144,3 +144,28 @@ def test_aggregate_valid_matches_upstream_selection(tmp_path: Path) -> None:
     three = aggregate(trials([tmp_path]), attempts=3)
     assert three["per_bug"]["zookeeper-2845"]["block_coverage"] == 0.75
     assert three["incomplete_bugs"]["zookeeper-2845"] == {"valid": 2, "trials": 3}
+
+
+def test_atif_trajectory_converts_for_upstream_leakage() -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from harbor_job_to_distdebug import atif_messages
+
+    atif = {
+        "steps": [
+            {"source": "system", "message": "sys"},
+            {"source": "user", "message": "task"},
+            {
+                "source": "agent",
+                "message": "look",
+                "reasoning_content": "think",
+                "tool_calls": [{"tool_call_id": "1", "function_name": "bash", "arguments": {"command": "curl x"}}],
+                "observation": {"results": [{"source_call_id": "1", "content": "out"}]},
+            },
+        ],
+        "subagent_trajectories": [{"steps": [{"source": "user", "message": "sub task"}, {"source": "agent", "message": "sub"}]}],
+    }
+    messages = atif_messages(atif)
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "assistant"]
+    call = messages[2]["tool_calls"][0]["function"]
+    assert call["name"] == "bash" and json.loads(call["arguments"]) == {"command": "curl x"}
+    assert messages[2]["reasoning_content"] == "think" and messages[3]["content"] == "out"

@@ -55,9 +55,10 @@ ARTIFACTS_DIR = ".artifacts"
 MINI_FINISH = "6. Only after validation succeeds, finish by issuing:\n   `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`"
 CLI_FINISH = "6. Only after validation succeeds, stop and reply with a one-sentence summary."
 
-# LLM API hosts reachable during the agent phase by default. Upstream runs every
-# command offline; this keeps the issue tracker, the fix and the benchmark's own
-# repository out of reach while letting an in-container agent call its model.
+# LLM API hosts reachable during the agent phase by default, so an in-container agent
+# can call its model. Direct requests to the issue tracker, the fix and the benchmark's
+# own repository fail. Unlike upstream's offline sandbox, a command holding the model
+# API key could still use that API's hosted search (see README, Sandbox).
 DEFAULT_ALLOWED_HOSTS = (
     "api.openai.com",
     "api.anthropic.com",

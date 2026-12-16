@@ -1,7 +1,9 @@
 """Convert a Harbor job directory into the upstream DistDebug-Bench results layout.
 
     <out>/<bug>/run-NN/diagnosis.json        (only if the agent left one)
-    <out>/<bug>/run-NN/trajectory.json       (Mini-SWE-Agent native trace, if present)
+    <out>/<bug>/run-NN/trajectory.json       (Mini-SWE-Agent native trace if present, else Harbor's
+                                             agent/trajectory.json (ATIF) converted to the same
+                                             message format, so any agent's run can be screened)
     <out>/<bug>/run-NN/session_stats.json    (tokens / cost from Harbor's result.json)
     <out>/<bug>/run-NN/harbor_trial.txt      (source trial directory)
 
@@ -12,6 +14,7 @@ The upstream tools can then be run unchanged on Harbor results:
 
 Trials of the same bug are numbered run-01, run-02, ... in start-time order.
 Directories whose name starts with "_" (e.g. ``_infra_failures``, ``_excluded``) are skipped.
+Trials with neither trace are listed at the end: upstream ``leakage`` cannot screen them.
 
 ``--redact-env NAME`` (repeatable) replaces the value of environment variable NAME with
 ``<REDACTED>`` in the copied files, including copies that the terminal line-wrapped.
@@ -47,11 +50,57 @@ def secret_patterns(names: list[str]) -> list[re.Pattern[str]]:
     return patterns
 
 
-def copy_redacted(src: Path, dst: Path, patterns: list[re.Pattern[str]]) -> None:
-    text = src.read_text(errors="surrogateescape")
+def redact(text: str, patterns: list[re.Pattern[str]]) -> str:
     for pattern in patterns:
         text = pattern.sub("<REDACTED>", text)
-    dst.write_text(text, errors="surrogateescape")
+    return text
+
+
+def copy_redacted(src: Path, dst: Path, patterns: list[re.Pattern[str]]) -> None:
+    dst.write_text(
+        redact(src.read_text(errors="surrogateescape"), patterns),
+        errors="surrogateescape",
+    )
+
+
+def atif_messages(trajectory: dict) -> list[dict]:
+    """Harbor ATIF steps as Mini-SWE-Agent-style messages, the format upstream ``leakage`` reads.
+
+    system/user steps become system/user messages; an agent step becomes an assistant message
+    (text, reasoning, tool calls) followed by one ``role: tool`` message per observation result.
+    Subagent trajectories are appended after the parent's steps.
+    """
+    messages: list[dict] = []
+    for step in trajectory.get("steps") or []:
+        source = step.get("source")
+        if source in ("system", "user"):
+            messages.append({"role": source, "content": step.get("message")})
+            continue
+        calls = [
+            {
+                "type": "function",
+                "function": {
+                    "name": c.get("function_name"),
+                    "arguments": json.dumps(c.get("arguments")),
+                },
+            }
+            for c in step.get("tool_calls") or []
+        ]
+        messages.append(
+            {
+                "role": "assistant",
+                "content": step.get("message"),
+                "reasoning_content": step.get("reasoning_content"),
+                "tool_calls": calls,
+            }
+        )
+        for result in (step.get("observation") or {}).get("results") or []:
+            messages.append({"role": "tool", "content": result.get("content")})
+    for sub in trajectory.get("subagent_trajectories") or []:
+        messages.extend(
+            m for m in atif_messages(sub) if m["role"] not in ("system", "user")
+        )
+    return messages
 
 
 def main() -> int:
@@ -72,6 +121,7 @@ def main() -> int:
         trials.append((result.get("started_at") or "", result_path.parent, result))
     trials.sort(key=lambda t: (bug_of(t[2]["task_name"]), t[0]))
     counts: dict[str, int] = {}
+    unscreened: list[str] = []
     for _, trial_dir, result in trials:
         bug = bug_of(result["task_name"])
         counts[bug] = counts.get(bug, 0) + 1
@@ -81,21 +131,47 @@ def main() -> int:
         if diagnosis.is_file():
             copy_redacted(diagnosis, run_dir / "diagnosis.json", patterns)
         trace = trial_dir / "agent" / "mini-swe-agent.trajectory.json"
+        atif = trial_dir / "agent" / "trajectory.json"
         if trace.is_file():
             copy_redacted(trace, run_dir / "trajectory.json", patterns)
+        elif atif.is_file():
+            converted = {
+                "messages": atif_messages(
+                    json.loads(atif.read_text(errors="surrogateescape"))
+                )
+            }
+            converted["info"] = {
+                "converted_from": "harbor-atif",
+                "source": str(atif.resolve()),
+            }
+            text = json.dumps(converted, indent=2, ensure_ascii=False)
+            (run_dir / "trajectory.json").write_text(
+                redact(text, patterns) + "\n", errors="surrogateescape"
+            )
+        else:
+            unscreened.append(trial_dir.name)
         agent = result.get("agent_result") or {}
         stats = {
             "input_tokens": agent.get("n_input_tokens"),
             "input_cached_tokens": agent.get("n_cache_tokens"),
             "output_tokens": agent.get("n_output_tokens"),
-            "total_tokens": (agent.get("n_input_tokens") or 0) + (agent.get("n_output_tokens") or 0),
+            "total_tokens": (agent.get("n_input_tokens") or 0)
+            + (agent.get("n_output_tokens") or 0),
             "cost": agent.get("cost_usd"),
-            "harbor_exception": (result.get("exception_info") or {}).get("exception_type"),
+            "harbor_exception": (result.get("exception_info") or {}).get(
+                "exception_type"
+            ),
             "harbor_rewards": (result.get("verifier_result") or {}).get("rewards"),
         }
         (run_dir / "session_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
         (run_dir / "harbor_trial.txt").write_text(str(trial_dir.resolve()) + "\n")
     print(f"Converted {len(trials)} trials of {len(counts)} bugs into {out}")
+    if unscreened:
+        print(
+            f"{len(unscreened)} trial(s) have no agent trace, so upstream leakage cannot screen them:"
+        )
+        for name in unscreened:
+            print(f"  {name}")
     return 0
 
 

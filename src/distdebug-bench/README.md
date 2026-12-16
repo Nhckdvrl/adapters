@@ -45,9 +45,12 @@ Mini-SWE-Agent, Codex CLI and OpenCode harnesses and a leakage checker.
   metrics. `diagnosis_scores.json` and `scoring_details.json` stay in the verifier logs.
 - **Network.** Upstream runs agent commands with no network. Here the agent phase uses
   `network_mode = "allowlist"` with LLM API hosts only (`--allowed-hosts`, or `extra_allowed_hosts` per run).
+  This is weaker than upstream's sandbox: see Sandbox under Notes & Caveats.
 - **Oracle.** `solution/solve.sh` writes the labeled blocks as a valid diagnosis (results under Notes & Caveats).
 - **Tools for parity.** `scripts/harbor_job_to_distdebug.py` converts Harbor jobs into the upstream
-  results layout, so upstream `score` and `leakage` run on them unchanged. `scripts/parity_compare.py`
+  results layout, so upstream `score` and `leakage` run on them unchanged. It copies Mini-SWE-Agent's
+  own trace and otherwise converts Harbor's `agent/trajectory.json` (ATIF) to the same message format, so
+  runs of any agent that writes one can be screened for leakage. `scripts/parity_compare.py`
   rescores both sides with the same `score_run`. `scripts/aggregate_valid.py` applies upstream's
   valid-attempt selection to Harbor's `reward.json` files.
 - No custom agent. Any Harbor agent can run the tasks.
@@ -91,8 +94,7 @@ harbor run -d orderlab/distdebug-bench -a <agent> -m "<model>"
 From the repository root, after generating the tasks:
 
 ```bash
-harbor run -p datasets/distdebug-bench -a oracle                     # oracle, all 34 tasks
-harbor run -c src/distdebug-bench/run_distdebug-bench.yaml           # parity agent setup (STEPFUN_API_KEY)
+harbor run -c src/distdebug-bench/run_distdebug-bench.yaml           # oracle, all 34 tasks
 harbor run -p datasets/distdebug-bench -a codex -m "openai/gpt-5-mini"
 # Mini-SWE-Agent with the upstream prompt
 harbor run -p datasets/distdebug-bench -a mini-swe-agent -m "<model>" \
@@ -100,7 +102,8 @@ harbor run -p datasets/distdebug-bench -a mini-swe-agent -m "<model>" \
   --ak 'session_id_headers=[]'
 ```
 
-Keep `session_id_headers=[]` with `mini-swe-agent`; both run configs set it (see Notes & Caveats).
+Keep `session_id_headers=[]` with `mini-swe-agent`; the parity config and the commented
+Mini-SWE-Agent block in `run_distdebug-bench.yaml` set it (see Notes & Caveats).
 If your model host is not in the allowlist, add it with `extra_allowed_hosts` or regenerate with
 `--allowed-hosts`.
 
@@ -122,7 +125,8 @@ upstream checkout needed); it lists bugs with fewer than N valid trials, which n
 python src/distdebug-bench/scripts/aggregate_valid.py jobs/<job> [jobs/<more-trials> ...] --attempts 3
 ```
 
-To use the upstream tools themselves (including the leakage rule) on a Harbor job:
+To use the upstream tools themselves (including the leakage rule) on a Harbor job, for any agent
+that writes a trajectory (trials without one are listed by the converter and stay unscreened):
 
 ```bash
 python scripts/harbor_job_to_distdebug.py jobs/<job> results/<name> --redact-env <API_KEY_VAR>
@@ -172,6 +176,9 @@ because the shared repo is over the Hub's file limit.
 
 **Setup (same on both sides).**
 - Mini-SWE-Agent 2.2.8, the harness of the paper's main table, and Harbor's built-in `mini-swe-agent`.
+- Harbor 0.27.0 from PyPI (tag `v0.27.0`, commit
+  [`96c86af`](https://github.com/harbor-framework/harbor/tree/96c86af3bc6d7e92f21fc771d21273be4714c8e9))
+  for all Harbor-side trials; local Docker via Colima.
 - StepFun `step-5-preview` via the Step Plan OpenAI-compatible endpoint (chat completions). StepFun
   publishes no dated snapshot id for it: `/v1/models` lists `step-5-preview` (created 2026-09-16) and
   every response reported that name. Runs: 2026-11-21 and 2026-11-22 on both sides.
@@ -196,9 +203,14 @@ plus two that were not counted:
 - run 2, elasticsearch-128583: flagged by the upstream leakage check, because the agent read the bug id
   from Harbor's agent log (see Notes & Caveats). Excluded, and rerun after the fix. Run 3 used the fix.
 
+So 23 of the 24 counted Harbor trials of runs 1–2 ran without `session_id_headers: []`; the rerun and
+all of run 3 had it. They were not rerun: the leakage check flags none of them, and the leak could only
+have raised Harbor's scores, while Harbor scored slightly lower than the original side.
+
 Both are kept in the parity upload (`_infra_failures/`, `_excluded/`). Upstream's rules would have
 discarded none of the original side's 36 attempts (all diagnoses valid, 0 flagged for leakage), so the
-Harbor-only gap from leakage that upstream discards is 0 here. After them, the leakage check
+Harbor-only gap from leakage that upstream discards is 0 here (the 36 counted Harbor trials are also
+0 flagged when screened through their ATIF trajectories instead of Mini-SWE-Agent's own traces). After them, the leakage check
 flags 0 of 36 traces on each side, and the in-container `reward.json` equals upstream's offline
 rescoring on 36 of 36 Harbor trials.
 
@@ -257,9 +269,18 @@ python src/distdebug-bench/scripts/parity_compare.py --upstream /path/to/distdeb
   label with `start_line == end_line`, which covers no lines under the scorer's half-open ranges, and on
   `tikv-18756` the label `RangeLatch::acquire` has a generic method name, so `mention_coverage` looks for
   `rangelatch.acquire`, which Rust-style `::` text does not contain. These are left as is.
-- **Sandbox.** Upstream runs agent commands in bubblewrap with no network. Here the agent runs in the
-  task container, and only LLM API hosts are reachable. Issue trackers, GitHub and the benchmark site
-  are not. The image has `git`, `python3`, `ripgrep`, `less`, `file` and `procps`, but no compilers or JDKs
+- **Sandbox.** Upstream runs Mini-SWE-Agent's commands in bubblewrap with no network, and runs its CLI
+  harnesses without the API key behind a gateway that refuses hosted tools (web search and the like).
+  Here the agent and its commands share the task container, which can reach the allowlisted LLM API
+  hosts and nothing else: direct requests to issue trackers, GitHub or the benchmark site fail (11 of the
+  36 counted Harbor parity trials tried one, and all failed). This is weaker than upstream in one way.
+  The model API key is in the agent's environment, so a command could call an allowlisted API's hosted
+  search (OpenAI, Google and OpenRouter offer one) and reach the web through it. Harbor turns off Claude
+  Code's and Codex's own web tools when the agent phase is not public, but not direct API calls. The
+  parity runs used a StepFun key and no command called an API host. Generating with
+  `--agent-network no-network` leaves only the agent's own model host (Harbor adds it), which narrows
+  but does not close this path; screen results with the leakage check (see Running Individual Trial).
+  The image has `git`, `python3`, `ripgrep`, `less`, `file` and `procps`, but no compilers or JDKs
   (the task is diagnosis, not reproduction). The workspace is `/workspace` instead of upstream's random
   `workspace-<uuid>`.
 - **Bug id in Harbor's mini-swe-agent log.** By default Harbor's `mini-swe-agent` passes the trial name

@@ -25,7 +25,7 @@ def main() -> None:
         "--split",
         choices=("lite", "full", "parity"),
         default="lite",
-        help="lite: the official 34-bug DistDebug-Bench Lite (default); full: all 120 bugs (not yet validated); "
+        help="lite: the official 34-bug DistDebug-Bench Lite (default); full: all 120 bugs (oracle 120/120); "
         "parity: the subset used for parity experiments",
     )
     parser.add_argument("--source-dir", type=Path, default=None, help="Existing checkout of OrderLab/distdebug-bench (default: clone the pinned commit)")
