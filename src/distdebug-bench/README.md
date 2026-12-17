@@ -42,7 +42,10 @@ Mini-SWE-Agent, Codex CLI and OpenCode harnesses and a leakage checker.
   without network, and only `/workspace/diagnosis.json` is passed to it, so the labels never enter the
   agent's image.
 - **Reward file.** `reward.json` has `reward` (= `block_coverage`), `valid_diagnosis`, and all upstream
-  metrics. `diagnosis_scores.json` and `scoring_details.json` stay in the verifier logs.
+  metrics. `diagnosis_scores.json` and `scoring_details.json` stay in the verifier logs. If the scorer
+  itself fails (not the diagnosis), no reward file is written and the traceback goes to
+  `scorer_error.txt`, so Harbor marks the trial's reward invalid (`RewardFileNotFoundError`) and leaves
+  it out of the job mean instead of counting a 0.
 - **Network.** Upstream runs agent commands with no network. Here the agent phase uses
   `network_mode = "allowlist"` with LLM API hosts only (`--allowed-hosts`, or `extra_allowed_hosts` per run).
   This is weaker than upstream's sandbox: see Sandbox under Notes & Caveats.
@@ -343,6 +346,7 @@ python src/distdebug-bench/scripts/parity_compare.py --upstream /path/to/distdeb
   check afterwards.
 - **`valid_diagnosis: 0`:** no `/workspace/diagnosis.json`, or one that fails the schema;
   `scoring_details.json` says why.
+- **`RewardFileNotFoundError`:** the scorer failed; the verifier logs have `scorer_error.txt`.
 - **"Upstream files differ from the pinned commit":** `--source-dir` is not at `c3e929b`.
 - **Windows hosts:** check out with LF line endings (`git config core.autocrlf false`); a CRLF
   `test.sh` or `build_snapshot.sh` fails in the container.

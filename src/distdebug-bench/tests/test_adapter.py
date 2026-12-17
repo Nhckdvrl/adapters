@@ -246,3 +246,55 @@ def test_trial_with_rejected_reward_is_not_a_valid_attempt(tmp_path: Path) -> No
     assert not (first / "diagnosis.json").exists()
     assert "RateLimitError" in json.loads((first / "session_stats.json").read_text())["failed_reason"]
     assert (second / "diagnosis.json").exists()
+
+
+def _run_test_sh(task: Path, root: Path, diagnosis: str | None) -> tuple[int, Path]:
+    """Run the task's own tests/test.sh with its container paths moved under `root`."""
+    tests, logs, workspace = root / "tests", root / "logs" / "verifier", root / "workspace"
+    script = (task / "tests" / "test.sh").read_text()
+    script = script.replace("/tests", str(tests)).replace("/logs/verifier", str(logs))
+    script = script.replace("/workspace/diagnosis.json", str(workspace / "diagnosis.json"))
+    (root / "test.sh").write_text(script)
+    workspace.mkdir(parents=True, exist_ok=True)
+    if diagnosis is not None:
+        (workspace / "diagnosis.json").write_text(diagnosis)
+    env = {**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"}
+    run = subprocess.run(["bash", str(root / "test.sh")], capture_output=True, env=env, check=False)
+    return run.returncode, logs
+
+
+@needs_source
+def test_scorer_failure_leaves_no_reward(tmp_path: Path) -> None:
+    """A scorer crash is not a zero: with no reward file Harbor marks the trial's reward
+    invalid. A malformed agent diagnosis is still a scored zero."""
+    import shutil
+
+    out = tmp_path / "out"
+    DistDebugBenchAdapter(out, source_dir=Path(SOURCE), task_ids=["zookeeper-2845"]).run()
+    task = out / "zookeeper-2845"
+    solve = (task / "solution" / "solve.sh").read_text()
+    oracle = solve.split("<<'DISTDEBUG_ORACLE_EOF'\n", 1)[1].split("\nDISTDEBUG_ORACLE_EOF", 1)[0]
+
+    def setup(name: str) -> Path:
+        root = tmp_path / name
+        shutil.copytree(task / "tests", root / "tests")
+        return root
+
+    status, logs = _run_test_sh(task, setup("oracle"), oracle)
+    assert status == 0 and json.loads((logs / "reward.json").read_text())["reward"] == 1.0
+
+    status, logs = _run_test_sh(task, setup("malformed"), "{not json")
+    reward = json.loads((logs / "reward.json").read_text())
+    assert status == 0 and reward["reward"] == 0.0 and reward["valid_diagnosis"] == 0
+    assert not (logs / "scorer_error.txt").exists()
+
+    # Same correct diagnosis, damaged label file, and a reward left over from before the scorer ran.
+    root = setup("damaged")
+    labels = root / "tests" / "benchmark" / "bugs" / "zookeeper" / "2845" / "blocks.json"
+    labels.write_text(labels.read_text()[:20])
+    (root / "logs" / "verifier").mkdir(parents=True)
+    (root / "logs" / "verifier" / "reward.json").write_text('{"reward": 1.0}')
+    status, logs = _run_test_sh(task, root, oracle)
+    assert status != 0
+    assert not (logs / "reward.json").exists() and not (logs / "reward.txt").exists()
+    assert "JSONDecodeError" in (logs / "scorer_error.txt").read_text()
