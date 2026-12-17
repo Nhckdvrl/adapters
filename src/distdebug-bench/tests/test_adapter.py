@@ -199,6 +199,50 @@ def test_export_never_inherits_files_from_an_earlier_export(tmp_path: Path) -> N
     )
 
     fresh = tmp_path / "fresh"
-    assert convert(failed, fresh, []) == (1, 1, ["zookeeper-2845__x"])
+    assert convert(failed, fresh, []) == (1, 1, ["zookeeper-2845__x"], [])
     run = fresh / "zookeeper-2845" / "run-01"
     assert not (run / "diagnosis.json").exists() and not (run / "trajectory.json").exists()
+
+
+def test_trial_with_rejected_reward_is_not_a_valid_attempt(tmp_path: Path) -> None:
+    """Agent hit RateLimitError (Harbor: reward_valid false) yet left a valid diagnosis.
+
+    Upstream keeps no diagnosis for a failed agent run and retries, so the next valid
+    trial is the one scored."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from aggregate_valid import aggregate, trials
+    from harbor_job_to_distdebug import convert
+
+    def trial(job: str, started: str, block: float, error: str | None) -> None:
+        d = tmp_path / job / "zookeeper-2845__t"
+        (d / "verifier").mkdir(parents=True)
+        (d / "artifacts" / "workspace").mkdir(parents=True)
+        (d / "artifacts" / "workspace" / "diagnosis.json").write_text("{}")
+        result = {
+            "task_name": "orderlab/distdebug-bench__zookeeper-2845",
+            "started_at": started,
+            "reward_valid": error is None,
+            "exception_info": {"exception_type": error} if error else None,
+        }
+        (d / "result.json").write_text(json.dumps(result))
+        reward = {"reward": block, "valid_diagnosis": 1, "block_coverage": block}
+        (d / "verifier" / "reward.json").write_text(json.dumps(reward))
+
+    trial("job1", "2026-01-01T00:00:00", 0.0, "RateLimitError")
+    trial("job2", "2026-01-01T01:00:00", 1.0, None)
+    jobs = [tmp_path / "job1", tmp_path / "job2"]
+
+    summary = aggregate(trials(jobs), attempts=1)
+    assert summary["metrics"]["block_coverage"] == 1.0
+    assert summary["incomplete_bugs"] == {}
+    assert summary["skipped_reward_invalid"] == [
+        {"bug": "zookeeper-2845", "trial": "zookeeper-2845__t", "exception": "RateLimitError", "valid_diagnosis": 1}
+    ]
+
+    out = tmp_path / "results"
+    for i, job in enumerate(jobs):
+        convert(job, out / str(i), [])
+    first, second = out / "0" / "zookeeper-2845" / "run-01", out / "1" / "zookeeper-2845" / "run-01"
+    assert not (first / "diagnosis.json").exists()
+    assert "RateLimitError" in json.loads((first / "session_stats.json").read_text())["failed_reason"]
+    assert (second / "diagnosis.json").exists()

@@ -1,6 +1,7 @@
 """Convert a Harbor job directory into the upstream DistDebug-Bench results layout.
 
-    <out>/<bug>/run-NN/diagnosis.json        (only if the agent left one)
+    <out>/<bug>/run-NN/diagnosis.json        (only if the agent left one and Harbor kept the
+                                             trial's reward; see below)
     <out>/<bug>/run-NN/trajectory.json       (Mini-SWE-Agent native trace if present, else Harbor's
                                              agent/trajectory.json (ATIF) converted to the same
                                              message format, so any agent's run can be screened)
@@ -15,6 +16,9 @@ The upstream tools can then be run unchanged on Harbor results:
 Trials of the same bug are numbered run-01, run-02, ... in start-time order.
 Directories whose name starts with "_" (e.g. ``_infra_failures``, ``_excluded``) are skipped.
 Trials with neither trace are listed at the end: upstream ``leakage`` cannot screen them.
+A trial whose reward Harbor rejected (``reward_valid`` false, e.g. the agent hit ``RateLimitError``)
+gets no ``diagnosis.json`` and a ``failed_reason`` in ``session_stats.json``: upstream keeps no
+diagnosis for an attempt whose agent run failed and retries it, so ``score`` skips it here too.
 <out-dir> must not exist or be empty, so no file from an earlier export can be read as part of
 a new trial's run; export each job (or set of jobs) into a fresh directory.
 
@@ -126,6 +130,7 @@ def convert(
     trials.sort(key=lambda t: (bug_of(t[2]["task_name"]), t[0]))
     counts: dict[str, int] = {}
     unscreened: list[str] = []
+    rejected: list[str] = []
     for _, trial_dir, result in trials:
         bug = bug_of(result["task_name"])
         counts[bug] = counts.get(bug, 0) + 1
@@ -134,7 +139,12 @@ def convert(
             parents=True
         )  # fresh: out was empty and run numbers are unique per bug
         diagnosis = trial_dir / "artifacts" / "workspace" / "diagnosis.json"
-        if diagnosis.is_file():
+        exception = (result.get("exception_info") or {}).get("exception_type")
+        # Harbor's verdict on whether the trial's reward stands; older results lack the field.
+        reward_valid = result.get("reward_valid", exception is None)
+        if not reward_valid:
+            rejected.append(f"{trial_dir.name}: {exception or 'no reward'}")
+        elif diagnosis.is_file():
             copy_redacted(diagnosis, run_dir / "diagnosis.json", patterns)
         trace = trial_dir / "agent" / "mini-swe-agent.trajectory.json"
         atif = trial_dir / "agent" / "trajectory.json"
@@ -168,10 +178,14 @@ def convert(
                 "exception_type"
             ),
             "harbor_rewards": (result.get("verifier_result") or {}).get("rewards"),
+            "harbor_reward_valid": bool(reward_valid),
+            "failed_reason": None
+            if reward_valid
+            else f"Harbor rejected the trial's reward ({exception or 'no reward'})",
         }
         (run_dir / "session_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
         (run_dir / "harbor_trial.txt").write_text(str(trial_dir.resolve()) + "\n")
-    return len(trials), len(counts), unscreened
+    return len(trials), len(counts), unscreened, rejected
 
 
 def main() -> int:
@@ -180,10 +194,17 @@ def main() -> int:
     ap.add_argument("out", type=Path)
     ap.add_argument("--redact-env", action="append", default=[])
     args = ap.parse_args()
-    n_trials, n_bugs, unscreened = convert(
+    n_trials, n_bugs, unscreened, rejected = convert(
         args.job, args.out, secret_patterns(args.redact_env)
     )
     print(f"Converted {n_trials} trials of {n_bugs} bugs into {args.out}")
+    if rejected:
+        print(
+            f"{len(rejected)} trial(s) exported without diagnosis.json because Harbor rejected "
+            "their reward (reward_valid false); upstream would retry them:"
+        )
+        for line in rejected:
+            print(f"  {line}")
     if unscreened:
         print(
             f"{len(unscreened)} trial(s) have no agent trace, so upstream leakage cannot screen them:"

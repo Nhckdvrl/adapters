@@ -119,7 +119,10 @@ diagnosis counts as 0. Upstream instead reruns a bug until it has N schema-valid
 the first N valid ones per bug, then weights bugs equally. The two agree when every diagnosis is valid
 (as in all 36 parity trials) and differ otherwise: one trial at 1.0 plus one invalid trial gives 0.5 in
 Harbor and 1.0 upstream. To get upstream's number, aggregate with `scripts/aggregate_valid.py` (no
-upstream checkout needed); it lists bugs with fewer than N valid trials, which need more trials:
+upstream checkout needed). It also skips trials whose reward Harbor rejected (`reward_valid` false in
+`result.json`, e.g. an agent `RateLimitError`) even if the verifier saw a valid diagnosis, since
+upstream keeps no diagnosis for a failed agent run and retries it; the converter below does the same.
+It lists those trials and the bugs with fewer than N valid trials, which need more trials:
 
 ```bash
 python src/distdebug-bench/scripts/aggregate_valid.py jobs/<job> [jobs/<more-trials> ...] --attempts 3

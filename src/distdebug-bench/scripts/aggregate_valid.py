@@ -8,6 +8,12 @@ then equally over bugs. This script applies that selection to the
 ``reward.json`` files of one or more Harbor jobs (trials ordered by start time;
 directories whose name starts with "_" are skipped), without an upstream checkout.
 
+A trial counts only if its diagnosis is schema-valid (``valid_diagnosis`` 1) and
+Harbor kept its reward (``reward_valid`` in result.json). When the agent run fails
+with an error whose reward Harbor rejects (e.g. ``RateLimitError``), upstream keeps
+no diagnosis for that attempt and retries it, so such a trial is skipped here and
+listed, even if its verifier wrote a valid diagnosis.
+
 Bugs with fewer than N valid trials are listed: run more trials for them (for
 example another ``harbor run`` on those tasks) and pass every job directory.
 To also drop attempts that saw the original issue or fix, convert the jobs with
@@ -22,6 +28,7 @@ import argparse
 import json
 from pathlib import Path
 from statistics import mean
+from typing import TYPE_CHECKING
 
 
 def bug_of(task_name: str) -> str:
@@ -29,8 +36,13 @@ def bug_of(task_name: str) -> str:
     return task_name.rsplit("/", 1)[-1].split("__", 1)[-1]
 
 
-def trials(job_dirs: list[Path]) -> list[tuple[str, str, dict | None]]:
-    """(bug, started_at, reward or None) for every trial result under the job dirs."""
+if TYPE_CHECKING:  # annotations are lazy, so this also runs on older Pythons
+    # (bug, started_at, reward or None, reward_valid, exception type, trial name)
+    Trial = tuple[str, str, dict | None, bool, str, str]
+
+
+def trials(job_dirs: list[Path]) -> list[Trial]:
+    """(bug, started_at, reward or None, reward_valid, exception type, trial name) per trial."""
     found = []
     for job in job_dirs:
         for result_path in sorted(job.rglob("result.json")):
@@ -43,23 +55,42 @@ def trials(job_dirs: list[Path]) -> list[tuple[str, str, dict | None]]:
             reward = (
                 json.loads(reward_path.read_text()) if reward_path.exists() else None
             )
+            exception = (result.get("exception_info") or {}).get("exception_type") or ""
+            # reward_valid is Harbor's verdict on whether this trial's reward stands;
+            # results without the field count as valid only if nothing failed.
+            harbor_valid = result.get("reward_valid", not exception)
             found.append(
-                (bug_of(result["task_name"]), result.get("started_at") or "", reward)
+                (
+                    bug_of(result["task_name"]),
+                    result.get("started_at") or "",
+                    reward,
+                    bool(harbor_valid),
+                    exception,
+                    result_path.parent.name,
+                )
             )
     return found
 
 
-def aggregate(found: list[tuple[str, str, dict | None]], attempts: int) -> dict:
-    by_bug: dict[str, list[tuple[str, dict | None]]] = {}
-    for bug, started, reward in found:
-        by_bug.setdefault(bug, []).append((started, reward))
-    per_bug, incomplete = {}, {}
+def aggregate(found: list[Trial], attempts: int) -> dict:
+    by_bug: dict[str, list[Trial]] = {}
+    for trial in found:
+        by_bug.setdefault(trial[0], []).append(trial)
+    per_bug, incomplete, harbor_invalid = {}, {}, []
     for bug, runs in sorted(by_bug.items()):
-        valid = [
-            r
-            for _, r in sorted(runs, key=lambda x: x[0])
-            if r and r.get("valid_diagnosis") == 1
-        ]
+        valid = []
+        for _, _, r, harbor_valid, exception, name in sorted(runs, key=lambda t: t[1]):
+            if not harbor_valid:
+                harbor_invalid.append(
+                    {
+                        "bug": bug,
+                        "trial": name,
+                        "exception": exception,
+                        "valid_diagnosis": (r or {}).get("valid_diagnosis"),
+                    }
+                )
+            elif r and r.get("valid_diagnosis") == 1:
+                valid.append(r)
         selected = valid[:attempts]
         if len(selected) < attempts:
             incomplete[bug] = {"valid": len(selected), "trials": len(runs)}
@@ -72,6 +103,7 @@ def aggregate(found: list[tuple[str, str, dict | None]], attempts: int) -> dict:
         "attempts_per_bug": attempts,
         "bugs_scored": len(per_bug),
         "incomplete_bugs": incomplete,
+        "skipped_reward_invalid": harbor_invalid,
         "metrics": overall,
         "per_bug": per_bug,
     }
@@ -98,6 +130,18 @@ def main() -> int:
     )
     for key, value in summary["metrics"].items():
         print(f"  {key:22} {100 * value:6.2f}%")
+    if summary["skipped_reward_invalid"]:
+        print(
+            f"{len(summary['skipped_reward_invalid'])} trial(s) skipped because Harbor rejected "
+            "their reward (reward_valid false), as upstream discards and retries failed attempts:"
+        )
+        for t in summary["skipped_reward_invalid"]:
+            note = (
+                " (verifier still saw a valid diagnosis)"
+                if t["valid_diagnosis"] == 1
+                else ""
+            )
+            print(f"  {t['bug']} {t['trial']}: {t['exception'] or 'no reward'}{note}")
     if summary["incomplete_bugs"]:
         print(
             f"{len(summary['incomplete_bugs'])} bug(s) have fewer than {args.attempts} valid attempts "
